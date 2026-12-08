@@ -19,7 +19,8 @@ from urllib.parse import urlencode
 
 from article_images import note_images
 
-BASE_URL = "https://openapi.biji.com/open/api/v1/resource/note/"
+RESOURCE_URL = "https://openapi.biji.com/open/api/v1/resource/"
+TRANSIT_TOPIC_NAME = "Skill中转"
 POLL_INTERVAL = 10
 REQUEST_TIMEOUT = 15
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -36,6 +37,7 @@ ERROR_REASONS = {
     "qps_bucket": "BIJI_RATE_LIMITED",
     "quota_day": "BIJI_QUOTA_EXHAUSTED",
     "quota_month": "BIJI_QUOTA_EXHAUSTED",
+    "quota_daily_exceeded": "BIJI_QUOTA_EXHAUSTED",
     "not_member": "BIJI_ACCOUNT_RESTRICTED",
 }
 
@@ -68,6 +70,35 @@ def safe_token(value):
     return ""
 
 
+def find_transit_topic(api):
+    """查完个人库列表后才允许建库，接口不可用时保守回退。"""
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    page = 1
+    while (remaining := deadline - time.monotonic()) > 0:
+        query = urlencode({"scope": "DEFAULT", "page": page})
+        data = api.request("list?" + query, resource="knowledge", timeout=remaining)
+        topics = data.get("topics")
+        if topics is None and data.get("total") == 0:
+            topics = []
+        if not isinstance(topics, list):
+            break
+        for topic in topics:
+            if not isinstance(topic, dict):
+                continue
+            if (topic.get("name") == TRANSIT_TOPIC_NAME
+                    and topic.get("scope") in (None, "", "DEFAULT")):
+                topic_id = safe_token(topic.get("topic_id")) or safe_token(topic.get("id"))
+                if not topic_id:
+                    raise BijiError("BIJI_TOPIC_LOOKUP_UNCONFIRMED")
+                return topic_id
+        if data.get("has_more") is False or (not topics and data.get("total") == 0):
+            return ""
+        if data.get("has_more") is not True or not topics:
+            break
+        page += 1
+    raise BijiError("BIJI_TOPIC_LOOKUP_UNCONFIRMED")
+
+
 class BijiAPI:
     def __init__(self, path):
         try:
@@ -94,13 +125,15 @@ class BijiAPI:
         self.headers = {"Authorization": api_key, "X-Client-ID": client_id}
         self.opener = urllib.request.build_opener(NoRedirect())
 
-    def request(self, endpoint, *, payload=None, timeout=REQUEST_TIMEOUT):
+    def request(self, endpoint, *, resource="note", payload=None, timeout=REQUEST_TIMEOUT):
         headers = {"Accept": "application/json", **self.headers}
         body = None
         if payload is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode()
-        request = urllib.request.Request(BASE_URL + endpoint, data=body, headers=headers)
+        request = urllib.request.Request(
+            f"{RESOURCE_URL}{resource}/{endpoint}", data=body, headers=headers,
+        )
 
         try:
             try:
@@ -165,6 +198,14 @@ class Operations:
                     PRIMARY KEY (account, article)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS transit_topics (
+                    account TEXT PRIMARY KEY,
+                    started_at REAL NOT NULL,
+                    topic_id TEXT NOT NULL DEFAULT '',
+                    fallback TEXT NOT NULL DEFAULT ''
+                )
+            """)
 
     def claim(self, *, resume):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -187,6 +228,70 @@ class Operations:
                 UPDATE operations SET phase = ?, identifier = ?
                 WHERE account = ? AND article = ? AND phase = ?
             """, (phase, identifier, *self.key, current))
+
+    def transit_topic(self, api):
+        """在同一应用内只发起一次知识库创建，并记住目标或全局回退。"""
+        account = self.key[0]
+        with closing(sqlite3.connect(self.path)) as db, db:
+            claimed = db.execute("""
+                INSERT INTO transit_topics (account, started_at) VALUES (?, ?)
+                ON CONFLICT (account) DO UPDATE SET started_at = excluded.started_at, fallback = ''
+                WHERE transit_topics.fallback = 'not_sent'
+            """, (account, time.time())).rowcount == 1
+
+        if claimed:
+            try:
+                topic_id = find_transit_topic(api)
+            except BijiError as exc:
+                # 列表未核实，没有发出创建请求。下一篇可以再查。
+                self.remember_transit_topic("", "not_sent")
+                return "", exc.code
+            fallback = ""
+            if not topic_id:
+                topic_id, fallback = self.create_transit_topic(api)
+            self.remember_transit_topic(topic_id, fallback)
+            return topic_id, ("BIJI_NETWORK" if fallback == "not_sent" else fallback)
+
+        # 并发文章等待已认领的建库请求。进程中断时可按保存普通笔记继续。
+        while True:
+            with closing(sqlite3.connect(self.path)) as db:
+                started, topic_id, fallback = db.execute("""
+                    SELECT started_at, topic_id, fallback FROM transit_topics WHERE account = ?
+                """, (account,)).fetchone()
+            if topic_id:
+                return topic_id, ""
+            if fallback == "not_sent":
+                return "", "BIJI_TOPIC_LOOKUP_UNCONFIRMED"
+            if fallback or time.time() >= started + 2 * REQUEST_TIMEOUT + 1:
+                # 已有创建结果或结果未知，只读查询便可认领后来出现的目标。
+                try:
+                    topic_id = find_transit_topic(api)
+                except BijiError:
+                    topic_id = ""
+                if topic_id:
+                    self.remember_transit_topic(topic_id, "")
+                    return topic_id, ""
+                return "", fallback or "BIJI_TOPIC_UNCONFIRMED"
+            time.sleep(0.1)
+
+    def remember_transit_topic(self, topic_id, fallback):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                UPDATE transit_topics SET topic_id = ?, fallback = ?
+                WHERE account = ? AND topic_id = ''
+            """, (topic_id, fallback, self.key[0]))
+
+    @staticmethod
+    def create_transit_topic(api):
+        try:
+            data = api.request("create", resource="knowledge", payload={"name": TRANSIT_TOPIC_NAME})
+        except BijiError as exc:
+            # 明确没有发送 HTTP 请求时，下一次联网可补做首次创建。
+            if exc.code == "BIJI_NETWORK" and exc.rejected:
+                return "", "not_sent"
+            return "", exc.code
+        topic_id = safe_token(data.get("id")) or safe_token(data.get("topic_id"))
+        return (topic_id, "") if topic_id else ("", "BIJI_TOPIC_UNCONFIRMED")
 
 
 @dataclass
@@ -222,6 +327,7 @@ def read_note(api, note_id):
 
 def clip_article(api, store, url, *, resume, wait_seconds, clock=time.monotonic, sleep=time.sleep):
     progress = Progress()
+    archive = {}
     phase, identifier = store.claim(resume=resume)
     if phase == "submitting":
         return {"code": "BIJI_SUBMISSION_UNKNOWN"}
@@ -233,7 +339,18 @@ def clip_article(api, store, url, *, resume, wait_seconds, clock=time.monotonic,
     try:
         if phase == "new":
             try:
-                data = api.request("save", payload={"note_type": "link", "link_url": url})
+                topic_id, fallback = store.transit_topic(api)
+            except sqlite3.Error:
+                # 此时文章还没有提交，允许恢复本地状态后重试。
+                store.advance("submitting", "rejected")
+                raise
+            payload = {"note_type": "link", "link_url": url}
+            if topic_id:
+                payload["topic_id"] = topic_id
+            if fallback:
+                archive["archive_fallback"] = fallback
+            try:
+                data = api.request("save", payload=payload)
             except BijiError as exc:
                 if exc.rejected:
                     store.advance("submitting", "rejected")
@@ -279,7 +396,7 @@ def clip_article(api, store, url, *, resume, wait_seconds, clock=time.monotonic,
                     break
                 sleep(POLL_INTERVAL)
         if not progress.note_id:
-            return {"code": "BIJI_PENDING", **progress.fields()}
-        return {**read_note(api, progress.note_id), **progress.fields()}
+            return {"code": "BIJI_PENDING", **progress.fields(), **archive}
+        return {**read_note(api, progress.note_id), **progress.fields(), **archive}
     except BijiError as exc:
         return {"code": exc.code, **exc.details, **progress.fields()}

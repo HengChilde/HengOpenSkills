@@ -7,6 +7,8 @@ description: 读取微信公众号文章的文字和正文图片，直读失败�
 
 用此 Skill 取得文章内容，再按用户要求阅读、摘要、分析或翻译。先直读微信。直读未取得正文时，已授权自动剪藏的请求会把文章链接存成一条得到大脑私有笔记。
 
+剪藏默认归入「Skill中转」知识库。知识库创建受限时，照常保存到全局笔记。
+
 首次启用自动剪藏、尚未启用时直读失败，或配置缺失时，按 [首次使用向导](references/setup.md#首次使用向导) 继续。
 
 ## 执行
@@ -21,12 +23,12 @@ python3 scripts/read_article.py 'https://mp.weixin.qq.com/s/文章标识'
 
 ## 使用结果
 
-- `OK` 时使用 `text`。若 `truncated=true`，从 `md_path` 分段读取完整正文。用户需要核对来源时，注明是微信直读还是得到大脑，并附原链接。
+- `OK` 时使用 `text`。若 `truncated=true`，从本次返回的 `md_path` 分段读取。读完或确认省略剩余部分后，在回复前执行 `python3 scripts/read_article.py --cleanup-article '<md_path>'`。需要核对来源时，注明是微信直读还是得到大脑，并附原链接。
 - `SUMMARY_ONLY` 时明确是得到大脑返回的摘要。正文为空、疑似截断或只有试读时，说明当前只拿到的内容范围。
 - `BIJI_PENDING` 时以原链接加 `--resume` 继续查询。如果续查后仍在处理，说明任务状态。收到 `BIJI_SUBMISSION_UNKNOWN` 时保留原记录，先在得到大脑核对是否已经生成笔记。
 - `IMAGE_ONLY` 时按下节查看可用图片，并说明内容来自图片。
 - 微信明确返回已删除、不可见或付费时，说明原站结果。
-- 配置、额度或连接失败时，按 [状态处理](references/setup.md#状态处理) 继续。
+- 配置、额度或连接失败，或结果含有 `archive_fallback` 时，按 [状态处理](references/setup.md#状态处理) 继续。
 
 ## 查看正文图片
 

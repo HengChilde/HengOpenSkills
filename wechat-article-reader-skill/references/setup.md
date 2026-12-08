@@ -4,7 +4,7 @@
 
 用户主动要求开启得到大脑时，从第 1 步开始。若用户只是想读文章，先尝试直读。直读失败且尚未开启备用方式时，告诉用户启用后的行为，并让用户选择是否开启：
 
-> 微信这次没返回正文。你可以开启得到大脑作为备用方式。以后直读失败时，我会把公众号链接保存到你的得到大脑私有笔记，再从那里读取正文。要现在配置吗？
+> 微信这次没返回正文。你可以开启得到大脑作为备用方式。以后直读失败时，我会把公众号链接存到你的得到大脑，再从那里读取正文。首次剪藏会尝试建立「Skill中转」个人知识库来归档。要现在配置吗？
 
 ### 1. 准备本机配置文件
 
@@ -49,7 +49,23 @@ python3 scripts/read_article.py --check-connection
 - 如果用户已经同意开启备用方式，继续处理原来读不到的文章。没有待处理文章时，结束配置，等用户发链接。
 - 如果检查失败，按下方状态表给用户一个明确的下一步。用户修正后再检查，从出错那一步继续。
 
-每个安装副本使用自己目录内的配置。环境变量 `WECHAT_BIJI_READER_HOME` 可以另指定任务和正文的存放位置。
+每个安装副本使用自己目录内的配置。环境变量 `WECHAT_BIJI_READER_HOME` 可以另指定任务状态的存放位置。
+
+## 「Skill中转」知识库
+
+首次通过本 Skill 提交剪藏前，脚本先分页查找账号自己的「Skill中转」个人知识库，找到了就直接复用。查完整个列表且没有同名库时，才会尝试创建。应用应能读取知识库（`topic.read`）、创建知识库（`topic.write`）以及把笔记加入知识库（`note.topic.write`）。原有笔记读写权限仍用于剪藏和取回正文。 [接口及权限说明](https://doc.biji.com/docs/WOxgwObNNiyMHWk1dl0cJqSxnEd)
+
+确定目标后，脚本在本地状态库按应用保存知识库 ID。后续新剪藏直接提交到同一个知识库。无法核实列表、达到知识库数量上限或平台拒绝创建时，文章照常按普通笔记保存。此前建库被拒后，如果账号里后来出现「Skill中转」，脚本仍可通过列表找到并复用。直读、连接检查和续查现有任务都不会创建知识库。
+
+## 临时正文清理
+
+读取本次返回的 `md_path`，关闭文件后在同一执行环境运行 `--cleanup-article`，将完整路径作为一个参数传入。只使用脚本返回的路径。文件已经被系统清理时，命令仍会返回成功。
+
+如果在 Windows PowerShell 上用 `py` 启动 Python，可在 Skill 目录运行以下命令。 [Python 临时文件说明](https://docs.python.org/3/library/tempfile.html#tempfile.gettempdir)
+
+```powershell
+py -3 scripts/read_article.py --cleanup-article "<本次返回的完整 md_path>"
+```
 
 ## 分发 Skill
 
@@ -65,6 +81,7 @@ python3 scripts/read_article.py --check-connection
 | `BIJI_CONFIG_INIT_ERROR` | 检查 Skill 目录的写入权限和空白模板是否齐全。 |
 | `BIJI_AUTH` | 请用户确认两个值来自同一个应用，凭据有效，且应用已开通所需权限。 |
 | `BIJI_ACCOUNT_RESTRICTED` | 在开放平台查看当前账号的 API 使用状态。用户仍可使用直读模式。 |
+| 结果含 `archive_fallback` | 本次提交走全局笔记。用主状态 `code` 判断文章是否已取回。若用户问到归档，再说明建库遇到的额度、权限或连接问题。 |
 | `BIJI_RATE_LIMITED`、`BIJI_QUOTA_EXHAUSTED` | 查看开放平台额度。已有任务 ID 时用 `--resume`。 |
 | `BIJI_PENDING` | 任务已保存，等待处理完成后续查。 |
 | `BIJI_NO_TASK` | 此链接当前没有可续查的任务，可重新执行普通读取。 |

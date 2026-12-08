@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -21,6 +21,7 @@ CONFIG_PATH = SKILL_DIR / ".local" / "biji.json"
 CONFIG_TEMPLATE = SKILL_DIR / "references" / "biji.example.json"
 FALLBACK_CODES = {"BLOCKED", "NETWORK", "PARSE_FAILED"}
 INLINE_LIMIT = 6000
+ARTICLE_TEMP_PREFIX = "wechat-article-reader-"
 
 
 def article_link(value):
@@ -44,23 +45,45 @@ def article_link(value):
     return url, key
 
 
-def present_article(result, folder):
+def present_article(result):
     if result["code"] != "OK":
         return result
     text = result["text"]
     if len(text) <= INLINE_LIMIT:
         return {**result, "truncated": False, "char_count": len(text)}
 
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    digest = hashlib.sha256(text.encode()).hexdigest()
-    path = folder / (digest + ".md")
-    # 先完整写入临时文件，再原子替换，其他进程始终读取完整正文。
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder,
-                                     delete=False) as output:
-        output.write(text)
-    os.replace(output.name, path)
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=ARTICLE_TEMP_PREFIX, suffix=".md", delete=False,
+        ) as output:
+            path = Path(output.name)
+            output.write(text)
+    except (OSError, KeyboardInterrupt):
+        if path is not None:
+            path.unlink(missing_ok=True)
+        raise
     return {**result, "text": text[:1200], "truncated": True,
             "md_path": str(path), "char_count": len(text)}
+
+
+def cleanup_article(path):
+    """只清理当前用户在系统临时目录生成的正文文件。"""
+    pattern = re.escape(ARTICLE_TEMP_PREFIX) + r"[A-Za-z0-9_-]+\.md"
+    if not path.is_absolute() or not re.fullmatch(pattern, path.name):
+        return {"code": "TEMP_ARTICLE_INVALID"}
+    try:
+        if path.parent.resolve() != Path(tempfile.gettempdir()).resolve():
+            return {"code": "TEMP_ARTICLE_INVALID"}
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+            return {"code": "TEMP_ARTICLE_INVALID"}
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError):
+        return {"code": "LOCAL_STATE_ERROR"}
+    return {"code": "TEMP_ARTICLE_CLEANED"}
 
 
 def init_config(path):
@@ -99,7 +122,7 @@ def run(url, key, home, *, config_path=CONFIG_PATH, direct_only=False, resume=Fa
     if not resume and (direct_only or direct["code"] not in FALLBACK_CODES):
         result = {**direct, "source": "wechat", "source_url": url}
         try:
-            return present_article(result, home / "articles" / "wechat")
+            return present_article(result)
         except OSError:
             return {"code": "LOCAL_STATE_ERROR", "source": "wechat", "source_url": url}
 
@@ -110,7 +133,7 @@ def run(url, key, home, *, config_path=CONFIG_PATH, direct_only=False, resume=Fa
         result.update(clip_article(
             api, store, url, resume=resume, wait_seconds=wait_seconds,
         ))
-        return present_article(result, home / "articles" / api.account)
+        return present_article(result)
     except BijiError as exc:
         result.update(config_result(exc, config_path))
     except (OSError, sqlite3.Error):
@@ -127,9 +150,16 @@ def main():
     mode.add_argument("--check-connection", action="store_true", help="验证得到大脑配置和读取权限")
     mode.add_argument("--direct-only", action="store_true", help="只读取微信原链接")
     mode.add_argument("--resume", action="store_true", help="只续查本地记录的得到大脑任务或笔记")
+    mode.add_argument("--cleanup-article", metavar="FILE", type=Path, help="清理本次读取的临时正文")
     parser.add_argument("--wait-seconds", type=int, default=90, metavar="SECONDS",
                         help="异步任务轮询预算，0 表示提交后立即返回任务 ID（默认 90 秒）")
     args = parser.parse_args()
+    if args.cleanup_article is not None:
+        if args.url is not None:
+            parser.error("--cleanup-article 无需文章链接")
+        result = cleanup_article(args.cleanup_article)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["code"] == "TEMP_ARTICLE_CLEANED" else 2
     if args.init or args.check_connection:
         if args.url is not None:
             parser.error("--init 和 --check-connection 无需文章链接")
