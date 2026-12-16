@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Agent%20Skills-SKILL.md-27364A?style=flat-square" alt="Agent Skills 格式：SKILL.md" />
-  <img src="https://img.shields.io/badge/Skills-4-42766A?style=flat-square" alt="4 个 Skill" />
+  <img src="https://img.shields.io/badge/Skills-5-42766A?style=flat-square" alt="5 个 Skill" />
   <img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-D5E7B2?style=flat-square" alt="文档语言：简体中文" />
 </p>
 
@@ -28,6 +28,7 @@
 | [商业模式画布](./business-model-craft-skill/SKILL.md) | 研究一家公司的商业模式，生成九宫格画布数据、中英文分析报告和可在本地预览的网页。 | 用商业模式画布分析 Costco，解释会员费和低毛利是怎么配合的。 |
 | [微信公众号文章读取](./wechat-article-reader-skill/SKILL.md) | 读取公开公众号文章的正文和配图，供摘要、分析或翻译。微信直读失败时，可按需配置得到大脑作为备用。 | 读一下这篇公众号文章，帮我概括主要观点，也看看文中的图表。 |
 | [AI 图片元数据清理](./ai-metadata-strip-universal/SKILL.md) | 清理图片中嵌入的 AI 生成标记和溯源元数据，保留原图像素。 | 帮我检查这批图片的 AI 生成标记，把清理后的副本另存一份。 |
+| [多 Agent 协同派工](./agent-handoffs-skill/SKILL.md) | 跨 DeepSeek、Codex、Gemini 等 Agent 规划、派工、交接和验收任务，统一记录每轮产物与运行日志。 | 把这项代码审查任务派给 Codex，完成后帮我核对并验收。 |
 
 <a id="installation"></a>
 
